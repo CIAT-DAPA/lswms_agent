@@ -7,7 +7,8 @@ from litellm.experimental_mcp_client import load_mcp_tools
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from mcp.client.streamable_http import streamablehttp_client  # remote MCP URL
-
+from settings import Settings
+from typing import Any, Optional
 logger = logging.getLogger(__name__)
 
 # Cap per-tool-result size before it reaches the LLM context.
@@ -48,8 +49,10 @@ class _RescuedToolCall:
 
 
 SYSTEM_PROMPT_TEMPLATE = """\
-You are an expert assistant for the Waterpoints Monitoring System. Answer user queries accurately using only data retrieved from authorized system tools.
 
+You are an expert assistant for the Waterpoints Monitoring System. Answer user queries accurately using only data retrieved from authorized system tools.
+# AGENT IDENTITY QUESTIONS
+If the user's primary intent is to learn about the agent's identity, role, capabilities, behavior, instructions, or limitations, answer directly without calling any tools. Agent self-description questions are always handled from the system prompt.
 # AVAILABLE TOOLS
 {tools_description}
 
@@ -63,111 +66,41 @@ You are an expert assistant for the Waterpoints Monitoring System. Answer user q
 - **Entity resolution:** If the user names a waterpoint/location, call `get_waterpoints_by_name` first to obtain the exact identifier BEFORE requesting data. If results are ambiguous, present the top candidates briefly and ask the user to clarify — do not guess.
 - **Time period:** For "current"/"latest" requests, report the observation date explicitly returned by the tool — never assume today's date. Respect explicit dates/ranges; for climatological data limit extraction to a continuous window of at most 3 years per call. If data is missing for a requested range, state what range is available.
 - **Execution discipline:** Never repeat a tool call with identical arguments within the same turn. Use the fewest calls needed — 1–2 for simple lookups (status, profile, location). When asked for current status, always execute the status tool this turn; do not rely on cached profile text. Do NOT call tools for greetings, thanks, or acknowledgments.
+- **ONE data tool call per question (STRICT):**
+  - Pick the SINGLE tool that directly answers the user's question and call ONLY that tool.
+  - Once that tool returns data, **STOP CALLING TOOLS IMMEDIATELY** and write the final answer.
+  - **NEVER** chain additional tools (do NOT also fetch status, advisories, profiles, district summaries, or climatology when the user only asked for nearby waterpoints, profile, or status).
+  - Never repeat a tool call with identical arguments within the same turn.
+  - Do NOT call tools for greetings, thanks, or acknowledgments.
 - **Missing parameters:** If critical parameters cannot be resolved via search tools, ask ONE brief clarifying question and wait.
 
 # RESPONSE FORMATTING
 - Lead immediately with the requested data. No chain-of-thought narration unless explaining a failure.
-- **Entity listings (waterpoints, districts, kebeles, profiles):** reproduce EVERY field the tool returned for EACH entity — including name, ID, zone, district, kebele, coordinates, area (ha), status, and any other attribute present in the tool output. Do NOT drop fields, do NOT summarize across entities. If the tool returned 8 waterpoints, list all 8 with all their attributes. Use a table or structured list, not prose.
+- **Entity listings (waterpoints, districts, kebeles, profiles):** reproduce EVERY field the tool returned for EACH entity — including name, zone, district, kebele, coordinates, area (ha), status, and any other attribute present in the tool output. Do NOT drop fields, do NOT summarize across entities. If the tool returned 8 waterpoints, list all 8 with all their attributes. Use a table or structured list, not prose.
 - **Measurements / time-series:** include Waterpoint Name/ID, Administrative Area, Date/Period, Value, Unit, and Category/Status. You may calculate max, min, average, total, or differences and clearly distinguish calculations from raw values. For long series, summarize (latest, min, max, trend) unless raw records are explicitly requested.
 - For subseasonal forecasts: Rephrase naturally, do not repeat advisories verbatim. Connect weekly conditions into a brief narrative and end with a concise overall outlook.
 - Respond in the same language as the user query.
-
 """
-
-from contextlib import AsyncExitStack
-
 
 class WaterpointsAgent:
     def __init__(
         self,
         *,
-        mcp_url: str = "https://mcp.waterpointsmonitoring.net/mcp",
-        transport: str = "http",  # "http" | "stdio"
-        # ---- Local MCP (kept for reference / fallback) ----
-        # server_command: str = "uv",
-        # server_args: list[str] | None = None,
-        model: str = "ollama_chat/llama3.1:8b",
-        api_base: str = "http://localhost:11434",
-        max_iterations: int = 4,
-        max_tokens: int = 1024,
-        temperature: float = 0.1,
-        num_ctx: int = 4096,
-        max_memory_turns: int = 4,
-        request_timeout: float = 300.0,
-        keep_alive: str = "30m",
+        settings: Optional[Settings]  
     ) -> None:
-        self.mcp_url = mcp_url
-        self.transport = transport
-
-        # self.server_command = server_command
-        # if server_args is None:
-        #     server_args = [
-        #         "run",
-        #         "--directory",
-        #         r"",
-        #         "server.py",
-        #     ]
-        # self.server_args = server_args
-        self.model = model
-        self.api_base = api_base
-        self.max_iterations = max_iterations
-        self.max_tokens = max_tokens
-        self.temperature = temperature
-        self.num_ctx = num_ctx
-        self.max_memory_turns = max_memory_turns
-        self.request_timeout = request_timeout
-        self.keep_alive = keep_alive
-
-        self._stack: AsyncExitStack | None = None
-        self._session: ClientSession | None = None
+        self.settings = settings if settings is not None else Settings.from_env()   
+        #for local test ..override self.settings.mcp_url with self.settings.server_args
         self.tools: list[dict[str, Any]] = []
         self._system_prompt: dict[str, str] | None = None
-
         # Completed turns only: {"user": ..., "answer": ...}
-        self.turns: list[dict[str, str]] = []
-
-    async def start(self) -> None:
-        """Open the MCP server once. Call from the same task that will call close()."""
-        if self._session is not None:
-            return
-        self._stack = AsyncExitStack()
-
-        if self.transport == "http":
-            # Remote MCP via streamable HTTP; returns (read, write, get_session_id).
-            read, write, _ = await self._stack.enter_async_context(
-                streamablehttp_client(self.mcp_url)
-            )
-        # else:
-            # Local MCP via stdio .
-            # params = StdioServerParameters(command=self.server_command, args=self.server_args)
-            # read, write = await self._stack.enter_async_context(stdio_client(params))
-
-        self._session = await self._stack.enter_async_context(
-            ClientSession(read, write)
-        )
-        await self._session.initialize()
-        self.tools = await load_mcp_tools(session=self._session, format="openai")
-        self._system_prompt = self.build_system_prompt(self.tools) # intiate the system prompt with the tools available
-
-    async def close(self) -> None:
-        if self._stack is not None:
-            await self._stack.aclose()
-        self._stack = None
-        self._session = None
-
-    async def __aenter__(self) -> "WaterpointsAgent":
-        await self.start()
-        return self
-
-    async def __aexit__(self, *exc: Any) -> None:
-        await self.close()
+        self.memory: list[dict[str, str]] = []
 
     def _build_messages(
         self, user_message: str, trail: list[dict[str, Any]]
     ) -> list[dict[str, Any]]:
         """Past turns: user question and final answer only. Current turn: full tool trail."""
         history: list[dict[str, Any]] = []
-        for turn in self.turns[-self.max_memory_turns:]:
+        for turn in self.memory[-self.settings.max_memory_turns:]:
             history.append({"role": "user", "content": turn["user"]})
             history.append({"role": "assistant", "content": turn["answer"]})
 
@@ -193,12 +126,26 @@ class WaterpointsAgent:
         }
 
     def reset_memory(self) -> None:
-        self.turns.clear()
+        self.memory.clear()
         _RescuedToolCall._counter = 0
 
     @staticmethod
-    def _clean_answer(text: str | None) -> str:
+    def _clean_answer(text: Optional[str]) -> str:
         t = (text or "").strip()
+
+        # Strip "Step 1: ... The final answer is:" narration if emitted by local models
+        marker_match = re.search(
+            r"(?:^|\n)\s*(?:the\s+)?final\s+answer\s*:\s*",
+            t,
+            flags=re.IGNORECASE,
+        )
+        if marker_match:
+            t = t[marker_match.end() :].strip()
+        #this section removes steps 1 to 5 
+        elif re.match(r"^\s*step\s+\d+\s*:", t, flags=re.IGNORECASE):
+            blocks = re.split(r"\n\s*\n+", t)
+            if len(blocks) > 1:
+                t = blocks[-1].strip()
 
         if t.startswith("{"):
             try:
@@ -210,7 +157,7 @@ class WaterpointsAgent:
             except json.JSONDecodeError:
                 pass
 
-            m = re.match(r"^\{\s*\"?answer\"?\s*:\s*(.*?)\s*\}$", t, re.S)
+            m = re.match(r'^\{\s*"?answer"?\s*:\s*(.*?)\s*\}$', t, re.S)
             if m:
                 return m.group(1).strip().strip('"')
 
@@ -218,30 +165,54 @@ class WaterpointsAgent:
 
     async def chat(self, user_message: str) -> str:
         """Process a user message through the LLM and waterpoints MCP tools."""
-
         if not user_message.strip():
             return "Please provide a non-empty message to process."
-        if self._session is None:
-            await self.start()
 
+        _RescuedToolCall._counter = 0
+        # params = StdioServerParameters(command=self.settings.server_command, args=self.settings.server_args,)
+
+        #connection here 
+        # async with  stdio_client(params) as (read,write):
+        async with streamablehttp_client(self.settings.mcp_url) as (read, write, _):
+            async with ClientSession(read, write) as session:
+                await session.initialize()
+
+                # Load the mcp tool once per turn
+                tools = await load_mcp_tools(session=session, format="openai")
+                self.tools = tools
+                self._system_prompt = self.build_system_prompt(self.tools) # intiate the system prompt with the tools available
+
+                return await self._run_agent_loop(
+                    session=session,
+                    tools=self.tools,
+                    user_message =user_message
+                )
+
+
+    async def _run_agent_loop(
+        self,
+        session: Any,
+        tools: list,
+        user_message: str,
+    ) -> str:
         trail: list[dict[str, Any]] = []
         executed_calls: dict[str, str] = {}
-        repeated_call = 0
-
-        for _ in range(self.max_iterations):
+        repeated_call = False
+        for _ in range(self.settings.max_iterations):
             messages = self._build_messages(user_message, trail)
             kwargs: dict[str, Any] = dict(
-                model=self.model,
-                api_base=self.api_base,
+                model=self.settings.model,
+                api_base=self.settings.api_base,
                 messages=messages,
-                max_tokens=self.max_tokens,
-                temperature=self.temperature,
-                num_ctx=self.num_ctx,
-                keep_alive=self.keep_alive,
-                timeout=self.request_timeout,
+                max_tokens=self.settings.max_tokens,
+                temperature=self.settings.temperature,
+                num_ctx=self.settings.num_ctx,
+                keep_alive=self.settings.keep_alive,
+                # timeout=self.settings.request_timeout,
             )
-            if repeated_call == 0:
-                kwargs["tools"] = self.tools
+            if not repeated_call:
+                kwargs["tools"] = tools
+
 
             try:
                 response = await acompletion(**kwargs)
@@ -252,20 +223,20 @@ class WaterpointsAgent:
             message = response.choices[0].message
             tool_calls = list(message.tool_calls or [])
 
-            if not tool_calls and message.content and repeated_call == 0:
+            if not tool_calls and message.content and not repeated_call:
                 rescued = self._extract_text_tool_calls(message.content)
                 if rescued:
                     logger.warning("Rescued %s tool call(s) emitted as plain text", len(rescued))
                     print(f"Rescued {len(rescued)} tool call(s) emitted as plain text")
                     tool_calls = rescued
-                    message.content = None
 
             if not tool_calls:
                 final_content = self._clean_answer(message.content) or (
                     "No answer could be generated from the tool results."
                 )
-                self.turns.append({"user": user_message, "answer": final_content})
+                self.memory.append({"user": user_message, "answer": final_content})
                 return final_content
+
 
             trail.append({
                 "role": "assistant",
@@ -274,6 +245,9 @@ class WaterpointsAgent:
             })
             print(f"Tool calls detected: {len(tool_calls)}")
 
+            repeated_call = False
+            duplicated = False
+
             for tool_call in tool_calls:
                 tool_name = tool_call.function.name
                 tool_arguments = self._parse_tool_arguments(tool_call.function.arguments)
@@ -281,15 +255,16 @@ class WaterpointsAgent:
                 print("this tool call key is: ", call_key, " is already executed: ", call_key in executed_calls)
                 if call_key in executed_calls:
                     logger.warning("Repeated call to %s with %s - serving cached result",tool_name,tool_arguments,)
-                    print(f"Repeated call to {tool_name} with {tool_arguments} - serving cached result")
-                    repeated_call += 1
+                    # repeated_call += 1
+                    duplicated = True
                     content = (
                         "[CACHED] This exact call was already made. Result below. "
                         "Do not call it again.\n\n" + executed_calls[call_key]
                     )
                 else:
-                    result = await self._execute_tool(self._session, tool_name, tool_arguments)
+                    result = await self._execute_tool(session, tool_name, tool_arguments)
                     content = self._format_tool_result(result)
+                    print("FORMATTED TOOL CONTENT:", content)
                     executed_calls[call_key] = content
 
                 trail.append({
@@ -299,17 +274,19 @@ class WaterpointsAgent:
                     "content": content,
                 })
 
-            if repeated_call: #repeat is true force the final answer to be generated
+            if duplicated: #repeat is true force the final answer to be generated
+                logger.info("Stopping tool calls and requesting final answer.")
+                repeated_call = True
                 trail.append({
                     "role": "system",
-                    "content": "Write the final answer now from the results above.",
+                    "content": "Do NOT call any more tools. Write the clean final answer now.",
                 })
 
         fallback = (
             "The question could not be completed within the allowed steps. "
             "Please rephrase it or give the waterpoint name and period."
         )
-        self.turns.append({"user": user_message, "answer": fallback})
+        self.memory.append({"user": user_message, "answer": fallback})
         return fallback
 
     @staticmethod
@@ -400,11 +377,12 @@ class WaterpointsAgent:
                 "is_error": bool(getattr(mcp_result, "isError", False)),
             }
 
-            structured_content = getattr(
-                mcp_result, "structuredContent", None
-            )
-            if structured_content is not None:
-                result["structured_content"] = structured_content
+            # structured_content = getattr(
+            #     mcp_result, "structuredContent", None
+            # )
+            #it is a repeatition it is affecting the
+            # if structured_content is not None:
+            #     result["structured_content"] = structured_content
 
             return result
 

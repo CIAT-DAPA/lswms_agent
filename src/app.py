@@ -2,15 +2,19 @@ import os
 
 import gradio as gr
 from dotenv import load_dotenv
-
+from settings import Settings
 from waterpoints_agent import WaterpointsAgent
 
 load_dotenv()
-# WATERPOINTS_MCP_URL = os.getenv("WATERPOINTS_MCP_URL", "https://mcp.waterpointsmonitoring.net/mcp")
 WATERPOINTS_AGENT_MODEL = os.getenv("WATERPOINTS_AGENT_MODEL", "ollama_chat/llama3.1:8b")
 WATERPOINTS_AGENT_API_BASE = os.getenv("WATERPOINTS_AGENT_API_BASE", "http://localhost:11434")
 PORT = int(os.getenv("WATERPOINTS_AGENT_PORT", 7860))
 WATERPOINTS_AGENT_HOST = os.getenv("WATERPOINTS_AGENT_HOST", "localhost")
+settings = Settings(
+    model=WATERPOINTS_AGENT_MODEL,
+    api_base=WATERPOINTS_AGENT_API_BASE,
+)
+
 
 # Cuantos mensajes recientes del historial se le pasan al modelo.
 # Controla el uso de la ventana de contexto (num_ctx) en conversaciones largas.
@@ -67,10 +71,7 @@ async def chat(message, history):
     # Un agente nuevo por llamada: sin estado compartido entre usuarios.
     # La sesion vive en el history que Gradio mantiene por navegador.
     agent = WaterpointsAgent(
-        # mcp_url=WATERPOINTS_MCP_URL,
-        model=WATERPOINTS_AGENT_MODEL,
-        api_base=WATERPOINTS_AGENT_API_BASE,
-        request_timeout=600.0,
+            settings=settings,
     )
     agent.memory = build_memory_from_history(history)
 
@@ -78,7 +79,8 @@ async def chat(message, history):
 
 
 app = gr.ChatInterface(
-    fn=chat, title="Dadoo Agent - Waterpoint Assistant",
+    fn=chat,
+    title="Dadoo Agent - Waterpoint Assistant",
     description="Your trusted assistant for accessing timely information on waterpoint status, pasture conditions, and climate risks across Ethiopia's pastoral landscapes."
 )
 
