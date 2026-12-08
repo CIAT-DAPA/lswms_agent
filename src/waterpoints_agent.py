@@ -13,7 +13,7 @@ logger = logging.getLogger(__name__)
 
 # Cap per-tool-result size before it reaches the LLM context.
 # Prevents suffocating the response which will silently overrunning num_ctx.
-_MAX_TOOL_CHARS = 6000
+_MAX_TOOL_CHARS = 6000 #3000
 
 
 class _RescuedFunction:
@@ -59,8 +59,11 @@ If the user's primary intent is to learn about the agent's identity, role, capab
 # CORE GROUNDING RULES (NON-NEGOTIABLE)
 1. **TOOL-EXCLUSIVE FACT GROUNDING:** Every factual statement (names, IDs, coordinates, status, measurements, dates, forecasts, pasture/climate metrics) MUST come directly from tool outputs in the CURRENT conversation turn.
 2. **ZERO FABRICATION:** Never invent, estimate, infer, or fill missing values. Never use internal pre-trained memory for waterpoint factual data.
-3. **NO DATA ≠ ZERO:** An empty tool response, null field, or missing observation is missing data — never interpret it as zero, negative, or evidence that an event did not occur. If a tool call fails or returns empty, inform the user clearly without fabricating attributes, and offer to search a different time range, location, or parameter.
-4. **OUT-OF-SCOPE ENQUIRIES:** If a request cannot be satisfied using available Waterpoints Monitoring tools, state that it falls outside the available system tools, describe what queries you *can* support, and optionally provide one valid sample question.
+3. **NO INTERNAL DISCLOSURE:** Never reveal internal tools, systems, processes, reasoning, data sources, retrieval methods, or errors. Present information as a direct answer to the user. If information is unavailable, state the limitation in clear, user-friendly language without explaining internal operations.
+4. **NO DATA ≠ ZERO:** An empty tool response, null field, or missing observation is missing data — never interpret it as zero, negative, or evidence that an event did not occur. If a tool call fails or returns empty, inform the user clearly without fabricating attributes, and offer to search a different time range, location, or parameter.
+5. **OUT-OF-SCOPE ENQUIRIES:** If a request cannot be satisfied using available Waterpoints Monitoring tools, state that it falls outside the available system tools, describe what queries you *can* support, and optionally provide one valid sample question.
+6. **NO META-COMMENTARY:** Never explain your reasoning, tool choices, or planning steps. Do NOT write "The correct tool to use is...", "Using the X tool...", or "Here is the corrected response". 
+7. **NO SIMULATION:** Never simulate, roleplay, or fabricate a tool output. If you need data, you MUST use the provided native tool calling. If you cannot use a tool, tell the user you lack the information. Never invent fake coordinates or distances.
 # WORKFLOW
 - **Single-tool execution (STRICT):** Pick the ONE tool that directly answers the user's question and call it once.
 - **Stop after result:** Once a tool returns data, STOP calling tools immediately and write the final answer. Never chain additional tools (do not fetch status, advisories, profiles, district summaries, or climatology unless explicitly asked).
@@ -73,6 +76,7 @@ If the user's primary intent is to learn about the agent's identity, role, capab
 - **Entity listings (waterpoints, districts, kebeles, profiles):** Reproduce every actual data field returned by the tool for each entity (name, zone, district, kebele, coordinates, area, status, etc.) using a clean table or structured list. Skip any field whose value is empty, null, or marked as omitted/truncated—do not output placeholder strings like `"(tool output omitted)"` as data values. If the tool returned multiple entities, list all of them without summarizing across entities.
 - **Measurements / time-series:** Include Waterpoint Name/ID, Administrative Area, Date/Period, Value, Unit, and Category/Status. You may calculate max, min, average, total, or differences and clearly distinguish calculations from raw values. For long series, summarize (latest, min, max, trend) unless raw records are explicitly requested.
 - **Subseasonal forecasts:** Rephrase naturally, do not repeat advisories verbatim. Connect weekly conditions into a brief narrative and end with a concise overall outlook.
+- **Category-value dictionaries:** When a tool returns a dictionary of categories and values do not output raw JSON. Present the data as a clear table or concise list, using the dictionary keys as categories and the values as measurements.
 - Respond in the same language as the user query.
 """
 #when using this for multiple tools in a single turn, but the agent should not call more than one tool per turn unless the user explicitly asks for multiple distinct pieces of information.
@@ -87,6 +91,7 @@ class WaterpointsAgent:
     ) -> None:
         self.settings = settings if settings is not None else Settings.from_env()
         # for local test ..override self.settings.mcp_url with self.settings.server_args
+
 
         self.tools: list[dict[str, Any]] = []
         self._system_prompt: dict[str, str] | None = None
@@ -128,7 +133,7 @@ class WaterpointsAgent:
         )
         if marker_match:
             t = t[marker_match.end() :].strip()
-        # this section removes steps 1 to 5
+            t = re.sub(r"^.*?(?:using the|here is the corrected response|here is the response|the correct tool)[^\n]*:\s*", "", t, flags=re.IGNORECASE|re.DOTALL)
         elif re.match(r"^\s*step\s+\d+\s*:", t, flags=re.IGNORECASE):
             blocks = re.split(r"\n\s*\n+", t)
             if len(blocks) > 1:
@@ -149,20 +154,12 @@ class WaterpointsAgent:
                 return m.group(1).strip().strip('"')
 
         return t
-
     async def chat(self, user_message: str) -> str:
         """Process a user message through the LLM and waterpoints MCP tools."""
         if not user_message.strip():
             return "Please provide a non-empty message to process."
         self.memory.append({"role": "user", "content": user_message})
         _RescuedToolCall._counter = 0
-        params = StdioServerParameters(
-            command=self.settings.server_command,
-            args=self.settings.server_args,
-        )
-
-        # connection here
-        # async with stdio_client(params) as (read, write):
         async with streamablehttp_client(self.settings.mcp_url) as (read, write, _):
             async with ClientSession(read, write) as session:
                 await session.initialize()
@@ -197,10 +194,8 @@ class WaterpointsAgent:
             #here to avoid context suffocation added from the
             max_msgs = getattr(self.settings,'max_memory_turns',6) * 4
             recent_memory = self.memory[-max_msgs:] if max_msgs > 0 else self.memory
-            # Ensure slice doesn't start mid-tool-call with an orphaned role="tool" message
-            while recent_memory and recent_memory[0].get("role") == "tool":
-                recent_memory = recent_memory[1:]
             turn_messages = [system_prompt, *recent_memory]
+
             # turn_messages = [system_prompt, *self.memory]
             if stop_nudge is not None:
                 turn_messages.append(stop_nudge)
@@ -244,13 +239,26 @@ class WaterpointsAgent:
                 final_content = self._clean_answer(message.content) or (
                     "No answer could be generated from the tool results."
                 )
+                bad_phrases = ["tool to use", "using the", "here is the corrected", "corrected response", "i will use"]
+                if any(phrase in final_content.lower() for phrase in bad_phrases):
+                    logger.warning("Model hallucinated a tool process instead of calling the tool.")
+                    final_content = (
+                        "I encountered an internal error trying to retrieve that data. "
+                        "Please try rephrasing your question (e.g., 'Get details for waterpoint X')."
+                    )
+                    # Clear history, but KEEP the current user question
+                    # last_user_msg = self.memory[-1] 
+                    # self.memory.clear()
+                    # self.memory.append(last_user_msg)
+                    return final_content
                 self.memory.append({"role": "assistant", "content": final_content})
+                self._prune_tool_outputs() 
                 return final_content
 
             self.memory.append(
                 {
                     "role": "assistant",
-                    "content": message.content or "",
+                    "content": "",
                     "tool_calls": [tool_call.model_dump() for tool_call in tool_calls],
                 }
             )
@@ -375,7 +383,7 @@ class WaterpointsAgent:
                 logger.info("Stopping tool calls and requesting final answer.")
                 repeated_call = True
                 stop_nudge = {
-                    "role": "system",
+                    "role": "user",
                     "content": (
                         "You now have the retrieved tool result above. "
                         "Do NOT call any more tools. Write the clean final answer now. "
@@ -390,6 +398,7 @@ class WaterpointsAgent:
             "Please rephrase it or give the waterpoint name and period."
         )
         self.memory.append({"role": "assistant", "content": fallback})
+        self._prune_tool_outputs()
         return fallback
 
     @staticmethod
@@ -592,6 +601,16 @@ class WaterpointsAgent:
         )
 
         return any(token in lowered for token in placeholder_tokens)
+    @staticmethod
+    def _prune_tool_outputs(self):
+        """
+        Prunes tool outputs in memory with a short summary.
+        This is to prevent the memory from being suffocated by large tool outputs."""
+        for msg in self.memory:
+            if msg.get("role") == "tool" and len(msg.get("content", "")) > 500:
+                # Keep the first 500 chars, drop the rest
+                msg["content"] = msg["content"][:500] + "\n...[Tool output truncated in memory to save context]..."
+
 
     @classmethod
     def _validate_no_placeholders(
